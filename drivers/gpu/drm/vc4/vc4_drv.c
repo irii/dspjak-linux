@@ -182,9 +182,10 @@ vc4_prime_import_sg_table(struct drm_device *dev,
 			  struct dma_buf_attachment *attach,
 			  struct sg_table *sgt)
 {
-	phys_addr_t phys = dma_to_phys(dev->dev, sg_dma_address(sgt->sgl));
+	struct device *dma_dev = drm_dev_dma_dev(dev);
+	phys_addr_t phys = dma_to_phys(dma_dev, sg_dma_address(sgt->sgl));
 
-	if (swiotlb_find_pool(dev->dev, phys))
+	if (swiotlb_find_pool(dma_dev, phys))
 		return ERR_PTR(-EINVAL);
 
 	return drm_gem_dma_prime_import_sg_table(dev, attach, sgt);
@@ -309,7 +310,9 @@ static bool firmware_kms(void)
 	return of_device_is_available(of_find_compatible_node(NULL, NULL,
 	       "raspberrypi,rpi-firmware-kms")) ||
 	       of_device_is_available(of_find_compatible_node(NULL, NULL,
-	       "raspberrypi,rpi-firmware-kms-2711"));
+	       "raspberrypi,rpi-firmware-kms-2711")) ||
+	       of_device_is_available(of_find_compatible_node(NULL, NULL,
+	       "raspberrypi,rpi-firmware-kms-2712"));
 }
 
 static int vc4_drm_bind(struct device *dev)
@@ -322,9 +325,8 @@ static int vc4_drm_bind(struct device *dev)
 	struct device_node *node;
 	struct drm_crtc *crtc;
 	enum vc4_gen gen;
+	bool fkms;
 	int ret = 0;
-
-	dev->coherent_dma_mask = DMA_BIT_MASK(32);
 
 	gen = (enum vc4_gen)of_device_get_match_data(dev);
 
@@ -333,19 +335,28 @@ static int vc4_drm_bind(struct device *dev)
 	else
 		driver = &vc4_drm_driver;
 
-	if (gen >= VC4_GEN_6_C)
-		dma_set_mask_and_coherent(dev, DMA_BIT_MASK(36));
-	else
+	/*
+	 * Without HVS/V3D components to provide the DMA device, fkms keeps
+	 * borrowing their DT DMA configuration.
+	 */
+	fkms = firmware_kms();
+	if (fkms) {
 		dma_set_mask_and_coherent(dev, DMA_BIT_MASK(32));
 
-	node = of_find_matching_node_and_match(NULL, vc4_dma_range_matches,
-					       NULL);
-	if (node) {
-		ret = of_dma_configure(dev, node, true);
-		of_node_put(node);
+		node = of_find_matching_node_and_match(NULL, vc4_dma_range_matches,
+						       NULL);
+		if (node) {
+			/*
+			 * The firmware scans out without the BCM2712 HVS IOMMU, so
+			 * don't inherit the HVS DMA setup there.
+			 */
+			if (gen < VC4_GEN_6_C)
+				ret = of_dma_configure(dev, node, true);
+			of_node_put(node);
 
-		if (ret)
-			return ret;
+			if (ret)
+				return ret;
+		}
 	}
 
 	vc4 = devm_drm_dev_alloc(dev, driver, struct vc4_dev, base);
@@ -395,7 +406,7 @@ static int vc4_drm_bind(struct device *dev)
 		goto err;
 	}
 
-	if (firmware && !firmware_kms()) {
+	if (firmware && !fkms) {
 		ret = rpi_firmware_property(firmware,
 					    RPI_FIRMWARE_NOTIFY_DISPLAY_DONE,
 					    NULL, 0);
@@ -497,6 +508,22 @@ static void vc4_platform_drm_shutdown(struct platform_device *pdev)
 	drm_atomic_helper_shutdown(platform_get_drvdata(pdev));
 }
 
+static int vc4_drm_suspend(struct device *dev)
+{
+	struct drm_device *drm = dev_get_drvdata(dev);
+
+	return drm_mode_config_helper_suspend(drm);
+}
+
+static int vc4_drm_resume(struct device *dev)
+{
+	struct drm_device *drm = dev_get_drvdata(dev);
+
+	return drm_mode_config_helper_resume(drm);
+}
+
+static DEFINE_SIMPLE_DEV_PM_OPS(vc4_drm_pm_ops, vc4_drm_suspend, vc4_drm_resume);
+
 static const struct of_device_id vc4_of_match[] = {
 	{ .compatible = "brcm,bcm2711-vc5", .data = (void *)VC4_GEN_5 },
 	/* NB GEN_6_C will be corrected on D0 hw to GEN_6_D via vc4_hvs_bind */
@@ -514,6 +541,7 @@ static struct platform_driver vc4_platform_driver = {
 	.driver		= {
 		.name	= "vc4-drm",
 		.of_match_table = vc4_of_match,
+		.pm	= pm_sleep_ptr(&vc4_drm_pm_ops),
 	},
 };
 
